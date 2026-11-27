@@ -1,0 +1,32 @@
+# Build artifacts
+bin/
+obj/
+TestResults/
+*.dll
+*.exe
+*.pdb
+*.mdb
+*.xml
+!RawAndWriggling.csproj
+!RawAndWriggling.Core.csproj
+!RawAndWriggling.Tests.csproj
+
+# Copied game/mod loader reference DLLs (if placed in libs/)
+libs/
+
+# IDE & user files
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.cache
+*.userosscache
+*.sln.docstates
+
+# Logs & MelonLoader runtime outputs
+*.log
+Latest.log
+MelonPreferences.cfg
+UserData/
+Mods/
