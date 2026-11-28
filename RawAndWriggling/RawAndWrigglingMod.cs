@@ -49,9 +49,11 @@ namespace RawAndWriggling
 
             RawConfigSnapshot snap = _config.Snapshot;
             LoggerInstance.Msg(
-                $"[RawAndWriggling] v1.0.0 Initialized | GrabRadius={snap.GrabRadius:F2}m, " +
-                $"MouthRadius={snap.MouthTriggerRadius:F2}m, HungerRestore={snap.HungerRestoreAmount:P0}, " +
-                $"AudioHaptics={snap.EnableFlailAudioAndHaptics}, RawPenalty={snap.RawPenaltyEnabled}");
+                $"[RawAndWriggling] v1.1.0 Initialized (Server-Authoritative | Zero Client Install Required) | " +
+                $"GrabRadius={snap.GrabRadius:F2}m, MouthRadius={snap.MouthTriggerRadius:F2}m, " +
+                $"Bites={snap.BitesToEat}x{snap.BiteIntervalSeconds:F2}s, Require2Hands={snap.RequireTwoHandsToGrab}, " +
+                $"HungerRestore={snap.HungerRestoreAmount:P0}, VanillaProxy={snap.EnableVanillaClientEffectsProxy}, " +
+                $"RawPenalty={snap.RawPenaltyEnabled}");
         }
 
         public override void OnPreferencesLoaded()

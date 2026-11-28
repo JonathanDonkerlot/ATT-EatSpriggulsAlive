@@ -13,8 +13,8 @@ using UnityEngine;
 namespace RawAndWriggling.Runtime
 {
     /// <summary>
-    /// Coordinates per-player VR Spriggull handlers, atomic ownership locks, post-throw AI recovery timers,
-    /// scheduled cut-off audio stops, and entity/player/scene lifecycle cleanup.
+    /// Server-authoritative coordinator for per-player VR Spriggull handlers, atomic ownership locks,
+    /// post-throw AI recovery timers, transient bite-proxy cleanup, and entity/player/scene lifecycle cleanup.
     /// </summary>
     internal sealed class RawAndWrigglingManager
     {
@@ -24,11 +24,20 @@ namespace RawAndWriggling.Runtime
             public float RemainingSeconds;
         }
 
+        private sealed class ScheduledProxyDestroy
+        {
+            public int EntityInstanceId;
+            public NetworkEntity Entity;
+            public float RemainingSeconds;
+        }
+
         public static RawAndWrigglingManager Instance { get; private set; }
 
         private readonly Dictionary<int, PlayerEatHandler> _players = new Dictionary<int, PlayerEatHandler>();
         private readonly Dictionary<int, RecoveringSpriggullTracker> _recovering = new Dictionary<int, RecoveringSpriggullTracker>();
         private readonly SpriggullOwnershipRegistry _ownership = new SpriggullOwnershipRegistry();
+        private readonly HashSet<int> _biteProxyIds = new HashSet<int>();
+        private readonly List<ScheduledProxyDestroy> _proxyDestroys = new List<ScheduledProxyDestroy>();
         private readonly List<ScheduledAudioStop> _audioStops = new List<ScheduledAudioStop>();
         private readonly List<int> _pruneBuffer = new List<int>();
 
@@ -48,6 +57,13 @@ namespace RawAndWriggling.Runtime
         {
             try
             {
+                if (!NetworkSceneManager.IsServer)
+                {
+                    if (_players.Count > 0 || _ownership.Count > 0)
+                        ClearAll();
+                    return;
+                }
+
                 _pruneBuffer.Clear();
                 foreach (KeyValuePair<int, PlayerEatHandler> kvp in _players)
                 {
@@ -63,14 +79,6 @@ namespace RawAndWriggling.Runtime
                         handler.AbortAllHolds();
                         _players.Remove(id);
                     }
-                }
-
-                if (!NetworkSceneManager.IsServer)
-                {
-                    PlayerController local = PlayerController.Current;
-                    if (local != null)
-                        RegisterPlayer(local);
-                    return;
                 }
 
                 HashSet<IPlayer> allPlayers = Player.AllPlayers;
@@ -116,6 +124,9 @@ namespace RawAndWriggling.Runtime
 
         public void TickAll()
         {
+            if (!NetworkSceneManager.IsServer)
+                return;
+
             RawConfigSnapshot cfg = _config.Snapshot;
             float dt = Time.unscaledDeltaTime;
 
@@ -132,11 +143,15 @@ namespace RawAndWriggling.Runtime
             }
 
             TickRecoveringTrackers(dt);
+            TickScheduledProxyDestroys(dt);
             TickScheduledAudioStops(dt);
         }
 
         public void FixedTickAll()
         {
+            if (!NetworkSceneManager.IsServer)
+                return;
+
             foreach (KeyValuePair<int, PlayerEatHandler> kvp in _players)
             {
                 try
@@ -152,6 +167,9 @@ namespace RawAndWriggling.Runtime
 
         public void LateTickAll()
         {
+            if (!NetworkSceneManager.IsServer)
+                return;
+
             foreach (KeyValuePair<int, PlayerEatHandler> kvp in _players)
             {
                 try
@@ -232,6 +250,41 @@ namespace RawAndWriggling.Runtime
             return false;
         }
 
+        public void RegisterBiteProxy(NetworkEntity entity, float lifetimeSeconds)
+        {
+            if (entity == null)
+                return;
+
+            NetworkEntity root = entity.PrefabRoot != null ? entity.PrefabRoot : entity;
+            int id = root.gameObject.GetInstanceID();
+            _biteProxyIds.Add(id);
+            _proxyDestroys.Add(new ScheduledProxyDestroy
+            {
+                EntityInstanceId = id,
+                Entity = root,
+                RemainingSeconds = lifetimeSeconds
+            });
+        }
+
+        public bool IsBiteProxyEntity(Component comp)
+        {
+            if (_biteProxyIds.Count == 0 || comp == null)
+                return false;
+
+            if (_biteProxyIds.Contains(comp.gameObject.GetInstanceID()))
+                return true;
+
+            NetworkEntity net = comp as NetworkEntity ?? comp.GetComponentInParent<NetworkEntity>();
+            if (net != null)
+            {
+                NetworkEntity root = net.PrefabRoot != null ? net.PrefabRoot : net;
+                if (root != null && _biteProxyIds.Contains(root.gameObject.GetInstanceID()))
+                    return true;
+            }
+
+            return false;
+        }
+
         public void RegisterRecoveryTracker(SavedSpriggullAiState state, float delaySeconds)
         {
             if (state == null || state.SpriggullRoot == null)
@@ -289,6 +342,7 @@ namespace RawAndWriggling.Runtime
                 return;
 
             int id = root.GetInstanceID();
+            _biteProxyIds.Remove(id);
             AbortHoldsForEntity(id);
             CancelRecoveryTracker(id);
         }
@@ -302,6 +356,11 @@ namespace RawAndWriggling.Runtime
             foreach (KeyValuePair<int, RecoveringSpriggullTracker> kvp in _recovering)
                 kvp.Value.CancelAndRestoreColliders();
             _recovering.Clear();
+
+            for (int i = 0; i < _proxyDestroys.Count; i++)
+                DestroyProxySafely(_proxyDestroys[i].Entity);
+            _proxyDestroys.Clear();
+            _biteProxyIds.Clear();
 
             for (int i = 0; i < _audioStops.Count; i++)
                 EatingAndSquawkFeedback.StopAudioControl(_audioStops[i].Control);
@@ -336,6 +395,37 @@ namespace RawAndWriggling.Runtime
 
             for (int i = 0; i < _pruneBuffer.Count; i++)
                 _recovering.Remove(_pruneBuffer[i]);
+        }
+
+        private void TickScheduledProxyDestroys(float dt)
+        {
+            for (int i = _proxyDestroys.Count - 1; i >= 0; i--)
+            {
+                ScheduledProxyDestroy item = _proxyDestroys[i];
+                item.RemainingSeconds -= dt;
+                if (item.RemainingSeconds <= 0f)
+                {
+                    _biteProxyIds.Remove(item.EntityInstanceId);
+                    DestroyProxySafely(item.Entity);
+                    _proxyDestroys.RemoveAt(i);
+                }
+            }
+        }
+
+        private static void DestroyProxySafely(NetworkEntity entity)
+        {
+            if (entity == null || entity.IsBeingDestroyed)
+                return;
+
+            try
+            {
+                if (NetworkSceneManager.IsServer)
+                    entity.SceneDestroy();
+            }
+            catch
+            {
+                // Ignore if already destroyed by scene unload.
+            }
         }
 
         private void TickScheduledAudioStops(float dt)

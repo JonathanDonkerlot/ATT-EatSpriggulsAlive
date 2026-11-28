@@ -64,7 +64,7 @@ namespace RawAndWriggling.Tests
             CustomAttribute infoAttr = modAsm.CustomAttributes.FirstOrDefault(a => a.AttributeType.Name == "MelonInfoAttribute");
             Assert.NotNull(infoAttr);
             Assert.Equal("Raw & Wriggling", infoAttr.ConstructorArguments[1].Value);
-            Assert.Equal("1.0.0", infoAttr.ConstructorArguments[2].Value);
+            Assert.Equal("1.1.0", infoAttr.ConstructorArguments[2].Value);
 
             Assert.Contains(modAsm.CustomAttributes, a => a.AttributeType.Name == "MelonGameAttribute");
 
@@ -103,7 +103,8 @@ namespace RawAndWriggling.Tests
                 }
             }
 
-            // 5. Verify every Harmony patch target exists AND is concrete (HasBody && !IsAbstract).
+            // 5. Verify ALL 16 Harmony patch targets exist AND are concrete (HasBody && !IsAbstract).
+            AssertPatchableMethodExists(gameAsm, "Alta.Networking.NetworkRigidbody", "PrepareForWrite", 1);
             AssertPatchableMethodExists(gameAsm, "Alta.Networking.NetworkRigidbody", "ClientUpdate", 0);
             AssertPatchableMethodExists(gameAsm, "Alta.Networking.NetworkRigidbody", "ApplySerializedValues", 1);
             AssertPatchableMethodExists(gameAsm, "Alta.Pathfinding.Walker", "FixedUpdate", 0);
@@ -112,6 +113,9 @@ namespace RawAndWriggling.Tests
             AssertPatchableMethodExists(gameAsm, "Alta.Intelligence.Spriggull", "BeginFlail", 1);
             AssertPatchableMethodExists(gameAsm, "Interactor", "CheckHold", 1);
             AssertPatchableMethodExists(gameAsm, "Interactor", "StartInteract", 4);
+            AssertPatchableMethodExists(gameAsm, "Interactor", "SyncStart", 3);
+            AssertPatchableMethodExists(gameAsm, "Interactor", "SyncStartGrabPoint", 3);
+            AssertPatchableMethodExists(gameAsm, "EdibleObject", "StartEat", 2);
             AssertPatchableMethodExists(gameAsm, "HealthObject", "OnKilled", 0);
             AssertPatchableMethodExists(gameAsm, "Alta.Networking.NetworkEntity", "OnDestroyedByScene", 1);
             AssertPatchableMethodExists(gameAsm, "Alta.Networking.NetworkEntity", "OnDestroy", 0);
@@ -122,6 +126,9 @@ namespace RawAndWriggling.Tests
             AssertFieldExists(gameAsm, "HandGestureController", "isFreeGestureMode");
             AssertFieldExists(gameAsm, "HandGestureController", "skeletonInput");
             AssertFieldExists(gameAsm, "Alta.Intelligence.Spriggull", "beak");
+            AssertFieldExists(gameAsm, "Alta.Intelligence.Agent", "eventMap");
+            AssertFieldExists(gameAsm, "Alta.Impact.ImpactDetector", "detectorCentral");
+            AssertFieldExists(gameAsm, "Alta.Impact.ImpactDetector", "syncImpact");
         }
 
         private static void AssertPatchableMethodExists(AssemblyDefinition asm, string typeName, string methodName, int paramCount)

@@ -26,6 +26,16 @@ namespace RawAndWriggling.Config
         private MelonPreferences_Entry<float> _rawPenaltyDamage;
         private MelonPreferences_Entry<bool> _enableDebugLogging;
 
+        // v1.1.0 preferences
+        private MelonPreferences_Entry<bool> _requireTwoHandsToGrab;
+        private MelonPreferences_Entry<bool> _requireTwoHandsToEat;
+        private MelonPreferences_Entry<float> _maxHandSeparation;
+        private MelonPreferences_Entry<int> _bitesToEat;
+        private MelonPreferences_Entry<float> _biteIntervalSeconds;
+        private MelonPreferences_Entry<float> _eatProgressResetGraceSeconds;
+        private MelonPreferences_Entry<bool> _incrementalHungerRestore;
+        private MelonPreferences_Entry<bool> _enableVanillaClientEffectsProxy;
+
         public RawConfigSnapshot Snapshot { get; private set; } = new RawConfigSnapshot();
 
         public void Initialize()
@@ -40,7 +50,7 @@ namespace RawAndWriggling.Config
 
             _mouthTriggerRadius = _category.CreateEntry(
                 "MouthTriggerRadius",
-                0.24f,
+                0.26f,
                 "Mouth Trigger Radius (m)",
                 "Radius around the forward mouth zone that triggers eating a held Spriggull.");
 
@@ -48,7 +58,7 @@ namespace RawAndWriggling.Config
                 "HungerRestoreAmount",
                 1.0f,
                 "Hunger Restore Amount (0-1)",
-                "Fraction of the hunger bar restored on eating a live Spriggull (1.0 = 100% full).");
+                "Total fraction of the hunger bar restored upon finishing a live Spriggull (1.0 = 100% full).");
 
             _enableFlailAudioAndHaptics = _category.CreateEntry(
                 "EnableFlailAudioAndHaptics",
@@ -60,7 +70,55 @@ namespace RawAndWriggling.Config
                 "RawPenaltyEnabled",
                 false,
                 "Raw Penalty Enabled",
-                "If true, eating a live Spriggull applies minor poison/nausea and small raw-food damage.");
+                "If true, finishing a live Spriggull applies minor poison/nausea and small non-lethal damage.");
+
+            _requireTwoHandsToGrab = _category.CreateEntry(
+                "RequireTwoHandsToGrab",
+                false,
+                "Require Two Hands To Grab",
+                "If true, grabbing a live Spriggull requires both hands gripping; if false, supports both 1-hand and 2-hand grabs.");
+
+            _requireTwoHandsToEat = _category.CreateEntry(
+                "RequireTwoHandsToEat",
+                false,
+                "Require Two Hands To Eat",
+                "If true, you must be holding the Spriggull with both hands to take bites.");
+
+            _maxHandSeparation = _category.CreateEntry(
+                "MaxHandSeparation",
+                1.10f,
+                "Max Two-Hand Separation (m)",
+                "Maximum distance between left and right hands for a two-handed Spriggull hold.");
+
+            _bitesToEat = _category.CreateEntry(
+                "BitesToEat",
+                4,
+                "Bites To Eat",
+                "Number of rhythmic bites required to slowly finish eating a live Spriggull.");
+
+            _biteIntervalSeconds = _category.CreateEntry(
+                "BiteIntervalSeconds",
+                0.65f,
+                "Bite Interval (s)",
+                "Seconds between consecutive bites while holding a live Spriggull in the mouth zone.");
+
+            _eatProgressResetGraceSeconds = _category.CreateEntry(
+                "EatProgressResetGraceSeconds",
+                1.50f,
+                "Eat Progress Reset Grace (s)",
+                "Seconds after pulling the Spriggull away from the mouth before bite progress resets.");
+
+            _incrementalHungerRestore = _category.CreateEntry(
+                "IncrementalHungerRestore",
+                true,
+                "Incremental Hunger Restore",
+                "Restores hunger gradually on each bite before topping off on the final bite.");
+
+            _enableVanillaClientEffectsProxy = _category.CreateEntry(
+                "EnableVanillaClientEffectsProxy",
+                true,
+                "Enable Vanilla-Client SFX/VFX Proxy",
+                "Spawns a brief micro-edible proxy and networked impact VFX so unmodded clients hear crunching and see particles.");
 
             _aiRecoveryDelaySeconds = _category.CreateEntry(
                 "AiRecoveryDelaySeconds",
@@ -78,19 +136,19 @@ namespace RawAndWriggling.Config
                 "HoldOffsetX",
                 0.0f,
                 "Hold Offset X (m)",
-                "Lateral local hand offset for the clutched Spriggull.");
+                "Lateral local hand offset for a single-handed clutched Spriggull.");
 
             _holdOffsetY = _category.CreateEntry(
                 "HoldOffsetY",
                 -0.08f,
                 "Hold Offset Y (m)",
-                "Vertical local hand offset for the clutched Spriggull.");
+                "Vertical local hand offset for a single-handed clutched Spriggull.");
 
             _holdOffsetZ = _category.CreateEntry(
                 "HoldOffsetZ",
                 0.08f,
                 "Hold Offset Z (m)",
-                "Forward local hand offset for the clutched Spriggull.");
+                "Forward local hand offset for a single-handed clutched Spriggull.");
 
             _mouthForwardOffset = _category.CreateEntry(
                 "MouthForwardOffset",
@@ -120,7 +178,7 @@ namespace RawAndWriggling.Config
                 "EnableDebugLogging",
                 false,
                 "Enable Debug Logging",
-                "Logs grab, release, mouth eat, and cleanup events to MelonLoader console.");
+                "Logs grab, 2-hand upgrade, bite progression, release, and cleanup events to MelonLoader console.");
 
             Refresh();
         }
@@ -145,7 +203,15 @@ namespace RawAndWriggling.Config
                 mouthVerticalOffset: _mouthVerticalOffset.Value,
                 rawPenaltyPoisonStrength: _rawPenaltyPoisonStrength.Value,
                 rawPenaltyDamage: _rawPenaltyDamage.Value,
-                enableDebugLogging: _enableDebugLogging.Value);
+                enableDebugLogging: _enableDebugLogging.Value,
+                requireTwoHandsToGrab: _requireTwoHandsToGrab.Value,
+                requireTwoHandsToEat: _requireTwoHandsToEat.Value,
+                maxHandSeparation: _maxHandSeparation.Value,
+                bitesToEat: _bitesToEat.Value,
+                biteIntervalSeconds: _biteIntervalSeconds.Value,
+                eatProgressResetGraceSeconds: _eatProgressResetGraceSeconds.Value,
+                incrementalHungerRestore: _incrementalHungerRestore.Value,
+                enableVanillaClientEffectsProxy: _enableVanillaClientEffectsProxy.Value);
         }
     }
 }

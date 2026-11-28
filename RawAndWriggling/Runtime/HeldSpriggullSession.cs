@@ -44,9 +44,10 @@ namespace RawAndWriggling.Runtime
     }
 
     /// <summary>
-    /// Manages a single live Spriggull while clutched in a player's VR hand:
+    /// Manages a single live Spriggull while clutched by one or both VR hands:
     /// disables AI/pathfinding/attack components, suppresses collisions with the holder,
-    /// keeps wing-flap animation and squawk audio active, and cleanly handles release or consumption.
+    /// supports seamless 1-hand and 2-hand carrying plus bite pull-in / chomp recoil,
+    /// keeps wing-flap animation and squawks active, and cleanly handles release or consumption.
     /// </summary>
     internal sealed class HeldSpriggullSession
     {
@@ -70,8 +71,6 @@ namespace RawAndWriggling.Runtime
         public GameObject SpriggullRoot { get; }
         public int RootInstanceId { get; }
         public PlayerController Holder { get; }
-        public Controller HoldingController { get; }
-        public bool IsLeftHand { get; }
         public Spriggull Agent { get; }
         public HealthObject Health { get; }
         public NetworkEntity NetworkEntity { get; }
@@ -115,8 +114,6 @@ namespace RawAndWriggling.Runtime
         public HeldSpriggullSession(
             GameObject spriggullRoot,
             PlayerController holder,
-            Controller holdingController,
-            bool isLeftHand,
             Spriggull agent,
             HealthObject health,
             NetworkEntity netEntity)
@@ -124,8 +121,6 @@ namespace RawAndWriggling.Runtime
             SpriggullRoot = spriggullRoot;
             RootInstanceId = spriggullRoot.GetInstanceID();
             Holder = holder;
-            HoldingController = holdingController;
-            IsLeftHand = isLeftHand;
             Agent = agent;
             Health = health;
             NetworkEntity = netEntity;
@@ -175,7 +170,7 @@ namespace RawAndWriggling.Runtime
             }
         }
 
-        public void BeginHold(RawConfigSnapshot cfg)
+        public void BeginHold(bool holdingLeft, bool holdingRight, RawConfigSnapshot cfg)
         {
             _holdStartTime = Time.unscaledTime;
             _nextSquawkTime = _holdStartTime + 0.15f;
@@ -188,29 +183,90 @@ namespace RawAndWriggling.Runtime
 
             if (cfg.EnableFlailAudioAndHaptics)
             {
-                _activeSquawk = EatingAndSquawkFeedback.PlayHeldSquawk(SpriggullRoot);
-                VrHandInputReader.TryPulseHaptic(Holder, HoldingController, 0.35f, 0.08f, 110f);
+                _activeSquawk = ServerEffectsDispatcher.PlayNetworkedOrLocalSquawk(Agent, SpriggullRoot);
+                if (holdingLeft)
+                    VrHandInputReader.TryPulseHaptic(Holder, Holder.LeftController, 0.35f, 0.08f, 110f);
+                if (holdingRight)
+                    VrHandInputReader.TryPulseHaptic(Holder, Holder.RightController, 0.35f, 0.08f, 110f);
             }
         }
 
-        public void UpdateCarriedPose(Transform handAnchor, RawConfigSnapshot cfg)
+        public void UpdateCarriedPose(
+            Transform leftAnchor,
+            Transform rightAnchor,
+            bool holdingLeft,
+            bool holdingRight,
+            Vector3 playerForward,
+            Vector3 mouthPos,
+            float biteProgress01,
+            float chompRecoil01,
+            RawConfigSnapshot cfg)
         {
-            if (!IsValid || handAnchor == null)
+            if (!IsValid)
                 return;
 
             float now = Time.unscaledTime;
             float elapsed = now - _holdStartTime;
 
-            float squirmY = Mathf.Sin(elapsed * 15f) * 0.020f;
-            float squirmYaw = Mathf.Sin(elapsed * 12f) * 14f;
-            float squirmRoll = Mathf.Cos(elapsed * 17f) * 11f;
+            // Increase wriggle intensity as the player starts biting into it.
+            float panicMult = 1f + (biteProgress01 * 0.45f) + (chompRecoil01 * 0.65f);
+            float squirmY = Mathf.Sin(elapsed * 15f * panicMult) * (0.020f + (chompRecoil01 * 0.015f));
+            float squirmYaw = Mathf.Sin(elapsed * 12f * panicMult) * (14f + (chompRecoil01 * 12f));
+            float squirmRoll = Mathf.Cos(elapsed * 17f * panicMult) * (11f + (chompRecoil01 * 10f));
 
-            float signedX = IsLeftHand ? -cfg.HoldOffsetX : cfg.HoldOffsetX;
-            Vector3 localOffset = new Vector3(signedX, cfg.HoldOffsetY + squirmY, cfg.HoldOffsetZ);
-            Vector3 desiredPos = handAnchor.TransformPoint(localOffset);
+            Vector3 desiredPos;
+            Quaternion desiredRot;
 
-            Quaternion localTilt = Quaternion.Euler(10f, squirmYaw, squirmRoll);
-            Quaternion desiredRot = handAnchor.rotation * localTilt;
+            if (holdingLeft && holdingRight && leftAnchor != null && rightAnchor != null)
+            {
+                Vector3 midpoint = (leftAnchor.position + rightAnchor.position) * 0.5f;
+                desiredPos = midpoint + new Vector3(0f, -0.06f + squirmY, 0f);
+
+                Vector3 rightAxis = rightAnchor.position - leftAnchor.position;
+                Vector3 flatForward = Vector3.Cross(rightAxis, Vector3.up);
+                flatForward.y = 0f;
+
+                if (flatForward.sqrMagnitude < 1e-4f)
+                {
+                    flatForward = new Vector3(playerForward.x, 0f, playerForward.z);
+                    if (flatForward.sqrMagnitude < 1e-4f)
+                        flatForward = Vector3.forward;
+                }
+                else if (Vector3.Dot(flatForward, playerForward) < 0f)
+                {
+                    flatForward = -flatForward;
+                }
+
+                Quaternion baseRot = Quaternion.LookRotation(flatForward.normalized, Vector3.up);
+                desiredRot = baseRot * Quaternion.Euler(8f, squirmYaw, squirmRoll);
+            }
+            else
+            {
+                bool useLeft = holdingLeft && leftAnchor != null;
+                Transform anchor = useLeft ? leftAnchor : rightAnchor;
+                if (anchor == null)
+                    return;
+
+                float signedX = useLeft ? -cfg.HoldOffsetX : cfg.HoldOffsetX;
+                Vector3 localOffset = new Vector3(signedX, cfg.HoldOffsetY + squirmY, cfg.HoldOffsetZ);
+                desiredPos = anchor.TransformPoint(localOffset);
+                desiredRot = anchor.rotation * Quaternion.Euler(10f, squirmYaw, squirmRoll);
+            }
+
+            // Pull progressively closer to the mouth during multi-bite eating and jolt back slightly on chomp.
+            if (biteProgress01 > 0f || chompRecoil01 > 0f)
+            {
+                Vector3 toMouth = mouthPos - desiredPos;
+                float pullDist = Mathf.Min(biteProgress01 * 0.08f, toMouth.magnitude * 0.55f);
+                if (toMouth.sqrMagnitude > 1e-6f && pullDist > 0f)
+                    desiredPos += toMouth.normalized * pullDist;
+
+                if (chompRecoil01 > 0f)
+                {
+                    Vector3 fwd = playerForward.sqrMagnitude > 1e-4f ? playerForward.normalized : Vector3.forward;
+                    desiredPos += (fwd * (0.025f * chompRecoil01)) + (Vector3.up * (0.015f * Mathf.Sin(chompRecoil01 * Mathf.PI)));
+                }
+            }
 
             float t = Mathf.Clamp01(Time.deltaTime * 30f);
             _lastDesiredPos = Vector3.Lerp(SpriggullRoot.transform.position, desiredPos, t);
@@ -223,13 +279,16 @@ namespace RawAndWriggling.Runtime
                 if (now >= _nextHapticTime)
                 {
                     _nextHapticTime = now + HapticIntervalSeconds;
-                    VrHandInputReader.TryPulseHaptic(Holder, HoldingController, 0.16f, 0.05f, 95f);
+                    if (holdingLeft)
+                        VrHandInputReader.TryPulseHaptic(Holder, Holder.LeftController, 0.16f, 0.05f, 95f);
+                    if (holdingRight)
+                        VrHandInputReader.TryPulseHaptic(Holder, Holder.RightController, 0.16f, 0.05f, 95f);
                 }
 
                 if (now >= _nextSquawkTime)
                 {
                     _nextSquawkTime = now + SquawkIntervalSeconds;
-                    _activeSquawk = EatingAndSquawkFeedback.PlayHeldSquawk(SpriggullRoot);
+                    _activeSquawk = ServerEffectsDispatcher.PlayNetworkedOrLocalSquawk(Agent, SpriggullRoot);
                 }
             }
         }

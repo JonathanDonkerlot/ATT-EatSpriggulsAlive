@@ -20,36 +20,31 @@ using UnityEngine;
 namespace RawAndWriggling.Runtime
 {
     /// <summary>
-    /// Per-player VR handler supporting independent left/right hand live Spriggull grabbing,
-    /// carrying, throwing, and live mouth-zone consumption.
+    /// Server-authoritative per-player VR handler supporting 1-hand and 2-hand live Spriggull grabbing,
+    /// seamless 1-to-2-hand upgrades, velocity-preserving throws, and slow multi-bite live eating.
     /// </summary>
     internal sealed class PlayerEatHandler
     {
         private const int MaxOverlapColliders = 64;
         private const float PostReleaseCooldownSeconds = 0.30f;
 
-        private sealed class HandSlot
-        {
-            public readonly bool IsLeftHand;
-            public readonly HandMotionBuffer MotionBuffer = new HandMotionBuffer();
-            public readonly HandHoldStateMachine StateMachine = new HandHoldStateMachine();
-            public HeldSpriggullSession Session;
-            public bool WasGripDown;
-            public double NextGrabAllowedTime;
-
-            public HandSlot(bool isLeftHand)
-            {
-                IsLeftHand = isLeftHand;
-            }
-        }
-
         private readonly PlayerController _player;
         private readonly RawAndWrigglingManager _manager;
         private readonly MelonLogger.Instance _log;
-        private readonly HandSlot _leftSlot = new HandSlot(isLeftHand: true);
-        private readonly HandSlot _rightSlot = new HandSlot(isLeftHand: false);
+
+        private readonly HandMotionBuffer _leftVelBuffer = new HandMotionBuffer();
+        private readonly HandMotionBuffer _rightVelBuffer = new HandMotionBuffer();
+        private readonly HandHoldStateMachine _stateMachine = new HandHoldStateMachine();
+        private readonly SlowEatTracker _eatTracker = new SlowEatTracker();
         private readonly Collider[] _overlapBuffer = new Collider[MaxOverlapColliders];
         private readonly HashSet<int> _seenCandidateRoots = new HashSet<int>();
+
+        private HeldSpriggullSession _heldSession;
+        private bool _holdingLeft;
+        private bool _holdingRight;
+        private bool _wasLeftGripDown;
+        private bool _wasRightGripDown;
+        private double _nextGrabAllowedTime;
 
         private Eater _cachedEater;
         private bool _eaterLookupDone;
@@ -65,22 +60,14 @@ namespace RawAndWriggling.Runtime
 
         public bool IsInteractorHoldingSpriggull(Interactor interactor)
         {
-            if (interactor == null || _player == null)
+            if (interactor == null || _player == null || _heldSession == null)
                 return false;
 
-            if (_leftSlot.Session != null &&
-                _player.LeftController != null &&
-                _player.LeftController.Interactor == interactor)
-            {
+            if (_holdingLeft && _player.LeftController != null && _player.LeftController.Interactor == interactor)
                 return true;
-            }
 
-            if (_rightSlot.Session != null &&
-                _player.RightController != null &&
-                _player.RightController.Interactor == interactor)
-            {
+            if (_holdingRight && _player.RightController != null && _player.RightController.Interactor == interactor)
                 return true;
-            }
 
             return false;
         }
@@ -93,167 +80,444 @@ namespace RawAndWriggling.Runtime
             if (!_player.IsAlive || _player.IsDowned || _player.IsSpirit)
             {
                 AbortAllHolds();
-                _leftSlot.MotionBuffer.Clear();
-                _rightSlot.MotionBuffer.Clear();
-                _leftSlot.WasGripDown = false;
-                _rightSlot.WasGripDown = false;
+                _leftVelBuffer.Clear();
+                _rightVelBuffer.Clear();
+                _wasLeftGripDown = false;
+                _wasRightGripDown = false;
                 return;
             }
 
+            Controller leftCtrl = _player.LeftController;
+            Controller rightCtrl = _player.RightController;
+            Transform leftAnchor = VrHandInputReader.GetHandAnchor(leftCtrl);
+            Transform rightAnchor = VrHandInputReader.GetHandAnchor(rightCtrl);
+
             double now = Time.unscaledTime;
-            TickHand(_leftSlot, _player.LeftController, cfg, now);
-            TickHand(_rightSlot, _player.RightController, cfg, now);
+
+            if (leftAnchor != null)
+            {
+                Vector3 lp = leftAnchor.position;
+                Quaternion lr = leftAnchor.rotation;
+                _leftVelBuffer.Record(now, new Vec3(lp.x, lp.y, lp.z), new Quat(lr.x, lr.y, lr.z, lr.w));
+            }
+            if (rightAnchor != null)
+            {
+                Vector3 rp = rightAnchor.position;
+                Quaternion rr = rightAnchor.rotation;
+                _rightVelBuffer.Record(now, new Vec3(rp.x, rp.y, rp.z), new Quat(rr.x, rr.y, rr.z, rr.w));
+            }
+
+            bool leftEmpty = leftAnchor != null && (_holdingLeft || VrHandInputReader.IsHandEmpty(leftCtrl));
+            bool rightEmpty = rightAnchor != null && (_holdingRight || VrHandInputReader.IsHandEmpty(rightCtrl));
+
+            bool leftGripDown = leftEmpty && VrHandInputReader.IsGripPressed(_player, leftCtrl, isLeftHand: true);
+            bool rightGripDown = rightEmpty && VrHandInputReader.IsGripPressed(_player, rightCtrl, isLeftHand: false);
+
+            bool leftJustPressed = leftGripDown && !_wasLeftGripDown;
+            bool rightJustPressed = rightGripDown && !_wasRightGripDown;
+
+            _wasLeftGripDown = leftGripDown;
+            _wasRightGripDown = rightGripDown;
+
+            if (_stateMachine.State == SpriggullHoldState.Held)
+            {
+                UpdateHeldState(cfg, leftAnchor, rightAnchor, leftCtrl, rightCtrl, leftGripDown, rightGripDown, now);
+            }
+            else if (now >= _nextGrabAllowedTime)
+            {
+                TryAcquireHold(cfg, leftAnchor, rightAnchor, leftGripDown, rightGripDown, leftJustPressed, rightJustPressed, now);
+            }
         }
 
         public void FixedTick()
         {
-            _leftSlot.Session?.SyncPhysicsPose();
-            _rightSlot.Session?.SyncPhysicsPose();
+            if (_stateMachine.State == SpriggullHoldState.Held && _heldSession != null)
+                _heldSession.SyncPhysicsPose();
         }
 
         public void LateTick()
         {
-            _leftSlot.Session?.SyncPhysicsPose();
-            _rightSlot.Session?.SyncPhysicsPose();
+            if (_stateMachine.State == SpriggullHoldState.Held && _heldSession != null)
+                _heldSession.SyncPhysicsPose();
         }
 
         public void AbortAllHolds()
         {
-            AbortSlotHold(_leftSlot, Time.unscaledTime);
-            AbortSlotHold(_rightSlot, Time.unscaledTime);
+            if (_heldSession != null)
+            {
+                int releasedId = _heldSession.RootInstanceId;
+                _heldSession.RestoreAllImmediately(resetMotion: true);
+                _heldSession = null;
+
+                if (_player != null)
+                    _manager.ReleaseOwnership(releasedId, _player.GetInstanceID());
+                else
+                    _manager.ForceReleaseOwnership(releasedId);
+            }
+
+            _holdingLeft = false;
+            _holdingRight = false;
+            _eatTracker.Reset();
+            _nextGrabAllowedTime = Time.unscaledTime + PostReleaseCooldownSeconds;
+            _stateMachine.AbortHold();
         }
 
         public void AbortIfHoldingEntity(int rootInstanceId)
         {
-            if (_leftSlot.Session != null && _leftSlot.Session.RootInstanceId == rootInstanceId)
-                AbortSlotHold(_leftSlot, Time.unscaledTime);
-
-            if (_rightSlot.Session != null && _rightSlot.Session.RootInstanceId == rootInstanceId)
-                AbortSlotHold(_rightSlot, Time.unscaledTime);
+            if (_heldSession != null && _heldSession.RootInstanceId == rootInstanceId)
+                AbortAllHolds();
         }
 
-        private void TickHand(HandSlot slot, Controller controller, RawConfigSnapshot cfg, double now)
+        private void TryAcquireHold(
+            RawConfigSnapshot cfg,
+            Transform leftAnchor,
+            Transform rightAnchor,
+            bool leftGripDown,
+            bool rightGripDown,
+            bool leftJustPressed,
+            bool rightJustPressed,
+            double now)
         {
-            Transform anchor = VrHandInputReader.GetHandAnchor(controller);
-            if (anchor == null)
+            if (cfg.RequireTwoHandsToGrab)
             {
-                if (slot.Session != null)
-                    AbortSlotHold(slot, now);
-                slot.WasGripDown = false;
+                if (!leftGripDown || !rightGripDown || (!leftJustPressed && !rightJustPressed))
+                    return;
+
+                if (Vector3.Distance(leftAnchor.position, rightAnchor.position) > cfg.MaxHandSeparation)
+                    return;
+
+                Vector3 midpoint = (leftAnchor.position + rightAnchor.position) * 0.5f;
+                GameObject twoHandTarget = FindNearestLiveSpriggull(
+                    midpoint,
+                    cfg.GrabRadius,
+                    leftAnchor.position,
+                    rightAnchor.position,
+                    requireBothHandsNear: true,
+                    out Spriggull agent,
+                    out HealthObject health,
+                    out NetworkEntity netEntity);
+
+                if (twoHandTarget != null)
+                    StartHold(twoHandTarget, agent, health, netEntity, leftUsed: true, rightUsed: true, cfg);
                 return;
             }
 
-            Vector3 pos = anchor.position;
-            Quaternion rot = anchor.rotation;
-            slot.MotionBuffer.Record(now, new Vec3(pos.x, pos.y, pos.z), new Quat(rot.x, rot.y, rot.z, rot.w));
-
-            bool gripPressed = VrHandInputReader.IsGripPressed(_player, controller, slot.IsLeftHand);
-            bool justPressed = gripPressed && !slot.WasGripDown;
-            slot.WasGripDown = gripPressed;
-
-            if (slot.StateMachine.State == SpriggullHoldState.Held)
-            {
-                UpdateHeldSlot(slot, anchor, gripPressed, cfg, now);
+            if (!leftJustPressed && !rightJustPressed)
                 return;
+
+            // 1. Prefer an immediate two-handed grab if both empty hands are gripping within separation & reach.
+            if (leftGripDown && rightGripDown &&
+                Vector3.Distance(leftAnchor.position, rightAnchor.position) <= cfg.MaxHandSeparation)
+            {
+                Vector3 midpoint = (leftAnchor.position + rightAnchor.position) * 0.5f;
+                GameObject bothTarget = FindNearestLiveSpriggull(
+                    midpoint,
+                    cfg.GrabRadius,
+                    leftAnchor.position,
+                    rightAnchor.position,
+                    requireBothHandsNear: false,
+                    out Spriggull bothAgent,
+                    out HealthObject bothHealth,
+                    out NetworkEntity bothNet);
+
+                if (bothTarget != null)
+                {
+                    StartHold(bothTarget, bothAgent, bothHealth, bothNet, leftUsed: true, rightUsed: true, cfg);
+                    return;
+                }
             }
 
-            if (justPressed &&
-                now >= slot.NextGrabAllowedTime &&
-                VrHandInputReader.IsHandEmpty(controller))
+            // 2. Single right-hand grab.
+            if (rightJustPressed && rightGripDown)
             {
-                TryAcquireForSlot(slot, controller, anchor, cfg);
+                GameObject rightTarget = FindNearestLiveSpriggull(
+                    rightAnchor.position,
+                    cfg.GrabRadius,
+                    rightAnchor.position,
+                    rightAnchor.position,
+                    requireBothHandsNear: false,
+                    out Spriggull rightAgent,
+                    out HealthObject rightHealth,
+                    out NetworkEntity rightNet);
+
+                if (rightTarget != null)
+                {
+                    StartHold(rightTarget, rightAgent, rightHealth, rightNet, leftUsed: false, rightUsed: true, cfg);
+                    return;
+                }
+            }
+
+            // 3. Single left-hand grab.
+            if (leftJustPressed && leftGripDown)
+            {
+                GameObject leftTarget = FindNearestLiveSpriggull(
+                    leftAnchor.position,
+                    cfg.GrabRadius,
+                    leftAnchor.position,
+                    leftAnchor.position,
+                    requireBothHandsNear: false,
+                    out Spriggull leftAgent,
+                    out HealthObject leftHealth,
+                    out NetworkEntity leftNet);
+
+                if (leftTarget != null)
+                {
+                    StartHold(leftTarget, leftAgent, leftHealth, leftNet, leftUsed: true, rightUsed: false, cfg);
+                }
             }
         }
 
-        private void TryAcquireForSlot(HandSlot slot, Controller controller, Transform anchor, RawConfigSnapshot cfg)
+        private void StartHold(
+            GameObject spriggullRoot,
+            Spriggull agent,
+            HealthObject health,
+            NetworkEntity netEntity,
+            bool leftUsed,
+            bool rightUsed,
+            RawConfigSnapshot cfg)
         {
-            GameObject spriggullRoot = FindNearestLiveSpriggull(
-                anchor.position,
-                cfg.GrabRadius,
-                out Spriggull agent,
-                out HealthObject health,
-                out NetworkEntity netEntity);
-
-            if (spriggullRoot == null)
-                return;
-
             int rootId = spriggullRoot.GetInstanceID();
             int ownerId = _player.GetInstanceID();
 
             if (!_manager.TryAcquireOwnership(rootId, ownerId))
                 return;
 
-            if (!slot.StateMachine.TryBeginHold(rootId))
+            if (!_stateMachine.TryBeginHold(rootId))
             {
                 _manager.ReleaseOwnership(rootId, ownerId);
                 return;
             }
 
-            // Cancel any pending post-throw AI recovery tracker on this Spriggull.
             _manager.CancelRecoveryTracker(rootId);
+            _eatTracker.Reset();
 
-            var session = new HeldSpriggullSession(
-                spriggullRoot,
-                _player,
-                controller,
-                slot.IsLeftHand,
-                agent,
-                health,
-                netEntity);
-
-            slot.Session = session;
-            session.BeginHold(cfg);
+            _holdingLeft = leftUsed;
+            _holdingRight = rightUsed;
+            _heldSession = new HeldSpriggullSession(spriggullRoot, _player, agent, health, netEntity);
+            _heldSession.BeginHold(leftUsed, rightUsed, cfg);
 
             if (cfg.EnableDebugLogging)
             {
-                _log?.Msg($"[RawAndWriggling] '{_player.name}' grabbed live '{spriggullRoot.name}' (Left={slot.IsLeftHand}).");
+                _log?.Msg($"[RawAndWriggling] '{_player.name}' grabbed live '{spriggullRoot.name}' (Left={leftUsed}, Right={rightUsed}).");
             }
         }
 
-        private void UpdateHeldSlot(
-            HandSlot slot,
-            Transform anchor,
-            bool gripPressed,
+        private void UpdateHeldState(
             RawConfigSnapshot cfg,
+            Transform leftAnchor,
+            Transform rightAnchor,
+            Controller leftCtrl,
+            Controller rightCtrl,
+            bool leftGripping,
+            bool rightGripping,
             double now)
         {
-            HeldSpriggullSession session = slot.Session;
-            if (session == null || !session.IsValid)
+            if (_heldSession == null || !_heldSession.IsValid)
             {
-                AbortSlotHold(slot, now);
+                AbortAllHolds();
                 return;
             }
 
-            if (IsInMouthEatingZone(session.CurrentWorldPosition, cfg, out Vector3 mouthWorldPos, out Vector3 headForward))
+            Vector3 birdPos = _heldSession.CurrentWorldPosition;
+
+            // Seamless 1-to-2-hand upgrade when the second empty hand grips near the held Spriggull.
+            if (!_holdingLeft && leftGripping && leftAnchor != null &&
+                VrHandInputReader.IsHandEmpty(leftCtrl) &&
+                Vector3.Distance(leftAnchor.position, birdPos) <= (cfg.GrabRadius + 0.25f))
             {
-                ConsumeHeldSpriggull(slot, session, mouthWorldPos, headForward, cfg, now);
+                _holdingLeft = true;
+                if (cfg.EnableDebugLogging)
+                    _log?.Msg($"[RawAndWriggling] '{_player.name}' added Left hand onto '{_heldSession.SpriggullRoot.name}' (now 2-handed).");
+            }
+
+            if (!_holdingRight && rightGripping && rightAnchor != null &&
+                VrHandInputReader.IsHandEmpty(rightCtrl) &&
+                Vector3.Distance(rightAnchor.position, birdPos) <= (cfg.GrabRadius + 0.25f))
+            {
+                _holdingRight = true;
+                if (cfg.EnableDebugLogging)
+                    _log?.Msg($"[RawAndWriggling] '{_player.name}' added Right hand onto '{_heldSession.SpriggullRoot.name}' (now 2-handed).");
+            }
+
+            bool leftStillHolding = _holdingLeft && leftGripping;
+            bool rightStillHolding = _holdingRight && rightGripping;
+
+            if (cfg.RequireTwoHandsToGrab && (!leftStillHolding || !rightStillHolding))
+            {
+                ReleaseHeldSpriggull(cfg, _holdingLeft, _holdingRight, now);
                 return;
             }
 
-            if (!gripPressed)
+            if (!leftStillHolding && !rightStillHolding)
             {
-                ReleaseHeldSpriggull(slot, session, cfg, now);
+                ReleaseHeldSpriggull(cfg, _holdingLeft, _holdingRight, now);
                 return;
             }
 
-            session.UpdateCarriedPose(anchor, cfg);
+            if (leftStillHolding && rightStillHolding && leftAnchor != null && rightAnchor != null)
+            {
+                float handSep = Vector3.Distance(leftAnchor.position, rightAnchor.position);
+                if (handSep > cfg.MaxHandSeparation)
+                {
+                    if (cfg.EnableDebugLogging)
+                        _log?.Msg($"[RawAndWriggling] Auto-dropped '{_heldSession.SpriggullRoot.name}': hand separation {handSep:F2}m > {cfg.MaxHandSeparation:F2}m.");
+                    AbortAllHolds();
+                    return;
+                }
+            }
+
+            _holdingLeft = leftStillHolding;
+            _holdingRight = rightStillHolding;
+
+            bool allowEat = !cfg.RequireTwoHandsToEat || (leftStillHolding && rightStillHolding);
+            bool inMouthZone = IsInMouthEatingZone(birdPos, cfg, out Vector3 mouthWorldPos, out Vector3 headForward);
+
+            SlowEatTickResult eatTick = _eatTracker.Tick(
+                allowEat && inMouthZone,
+                Time.unscaledDeltaTime,
+                cfg.BitesToEat,
+                cfg.BiteIntervalSeconds,
+                cfg.EatProgressResetGraceSeconds);
+
+            if (eatTick.Kind == SlowEatEventKind.IntermediateBite)
+            {
+                HandleIntermediateBite(eatTick, mouthWorldPos, headForward, cfg);
+            }
+            else if (eatTick.Kind == SlowEatEventKind.FinalBite)
+            {
+                FinishConsumingSpriggull(mouthWorldPos, headForward, cfg, now);
+                return;
+            }
+
+            _heldSession.UpdateCarriedPose(
+                leftAnchor,
+                rightAnchor,
+                leftStillHolding,
+                rightStillHolding,
+                headForward,
+                mouthWorldPos,
+                _eatTracker.BiteProgress01,
+                _eatTracker.ChompRecoil01,
+                cfg);
         }
 
-        private void ReleaseHeldSpriggull(
-            HandSlot slot,
-            HeldSpriggullSession session,
+        private void HandleIntermediateBite(
+            SlowEatTickResult eatTick,
+            Vector3 mouthPos,
+            Vector3 headForward,
+            RawConfigSnapshot cfg)
+        {
+            if (_heldSession == null)
+                return;
+
+            ServerEffectsDispatcher.DispatchBiteEffects(
+                _player,
+                _heldSession.SpriggullRoot,
+                _heldSession.Agent,
+                mouthPos,
+                headForward,
+                _heldSession.ActiveSquawk,
+                isFinalBite: false,
+                enableVanillaProxy: cfg.EnableVanillaClientEffectsProxy,
+                enableHapticsAndAudio: cfg.EnableFlailAudioAndHaptics,
+                holdingLeft: _holdingLeft,
+                holdingRight: _holdingRight,
+                manager: _manager);
+
+            if (cfg.IncrementalHungerRestore && NetworkSceneManager.IsServer)
+            {
+                ApplyIncrementalHungerBite(cfg.HungerRestoreAmount, eatTick.TotalBites);
+            }
+
+            if (cfg.EnableDebugLogging)
+            {
+                _log?.Msg($"[RawAndWriggling] '{_player.name}' bit '{_heldSession.SpriggullRoot?.name}' ({eatTick.BiteIndex}/{eatTick.TotalBites}).");
+            }
+        }
+
+        private void FinishConsumingSpriggull(
+            Vector3 mouthPos,
+            Vector3 headForward,
             RawConfigSnapshot cfg,
             double now)
         {
-            slot.Session = null;
-            slot.NextGrabAllowedTime = now + PostReleaseCooldownSeconds;
-            slot.StateMachine.TryReleaseToRecover();
+            HeldSpriggullSession session = _heldSession;
+            bool wasLeft = _holdingLeft;
+            bool wasRight = _holdingRight;
+
+            _heldSession = null;
+            _holdingLeft = false;
+            _holdingRight = false;
+            _eatTracker.Reset();
+            _nextGrabAllowedTime = now + PostReleaseCooldownSeconds;
+            _stateMachine.TryConsume();
+
+            if (session == null)
+                return;
 
             int rootId = session.RootInstanceId;
             _manager.ReleaseOwnership(rootId, _player.GetInstanceID());
+            _manager.CancelRecoveryTracker(rootId);
 
-            slot.MotionBuffer.ComputeReleaseVelocities(
+            GameObject spriggullRoot = session.SpriggullRoot;
+            NetworkEntity netEntity = session.NetworkEntity;
+            Spriggull agent = session.Agent;
+            AudioControl activeSquawk = session.ActiveSquawk;
+            session.PrepareForConsumption();
+
+            ServerEffectsDispatcher.DispatchBiteEffects(
+                _player,
+                spriggullRoot,
+                agent,
+                mouthPos,
+                headForward,
+                activeSquawk,
+                isFinalBite: true,
+                enableVanillaProxy: cfg.EnableVanillaClientEffectsProxy,
+                enableHapticsAndAudio: cfg.EnableFlailAudioAndHaptics,
+                holdingLeft: wasLeft,
+                holdingRight: wasRight,
+                manager: _manager);
+
+            if (NetworkSceneManager.IsServer)
+            {
+                ApplyFinalNutritionAndRawEffects(cfg);
+            }
+
+            DespawnConsumedSpriggull(spriggullRoot, netEntity);
+
+            if (cfg.EnableDebugLogging)
+            {
+                _log?.Msg($"[RawAndWriggling] '{_player.name}' finished eating live '{spriggullRoot?.name}'! HungerRestore={cfg.HungerRestoreAmount:P0}, RawPenalty={cfg.RawPenaltyEnabled}");
+            }
+        }
+
+        private void ReleaseHeldSpriggull(
+            RawConfigSnapshot cfg,
+            bool useLeft,
+            bool useRight,
+            double now)
+        {
+            HeldSpriggullSession session = _heldSession;
+            _heldSession = null;
+            _holdingLeft = false;
+            _holdingRight = false;
+            _eatTracker.Reset();
+            _nextGrabAllowedTime = now + PostReleaseCooldownSeconds;
+
+            if (session == null || session.SpriggullRoot == null)
+            {
+                _stateMachine.AbortHold();
+                return;
+            }
+
+            _stateMachine.TryReleaseToRecover();
+            _manager.ReleaseOwnership(session.RootInstanceId, _player.GetInstanceID());
+
+            ComputeCombinedReleaseVelocities(
                 now,
+                useLeft,
+                useRight,
                 cfg.ThrowVelocityMultiplier,
                 out Vec3 linVel,
                 out Vec3 angVel);
@@ -265,64 +529,74 @@ namespace RawAndWriggling.Runtime
                 playerColliders);
 
             if (aiState != null)
-            {
                 _manager.RegisterRecoveryTracker(aiState, cfg.AiRecoveryDelaySeconds);
-            }
 
             if (cfg.EnableDebugLogging)
             {
-                _log?.Msg($"[RawAndWriggling] '{_player.name}' released '{session.SpriggullRoot?.name}' (throwSpeed={linVel.Magnitude:F2}m/s).");
+                _log?.Msg($"[RawAndWriggling] '{_player.name}' released '{session.SpriggullRoot.name}' (throwSpeed={linVel.Magnitude:F2}m/s).");
             }
         }
 
-        private void ConsumeHeldSpriggull(
-            HandSlot slot,
-            HeldSpriggullSession session,
-            Vector3 mouthPos,
-            Vector3 headForward,
-            RawConfigSnapshot cfg,
-            double now)
+        private void ComputeCombinedReleaseVelocities(
+            double now,
+            bool useLeft,
+            bool useRight,
+            float multiplier,
+            out Vec3 linVel,
+            out Vec3 angVel)
         {
-            slot.Session = null;
-            slot.NextGrabAllowedTime = now + PostReleaseCooldownSeconds;
-            slot.StateMachine.TryConsume();
+            Vec3 leftLin = Vec3.Zero;
+            Vec3 leftAng = Vec3.Zero;
+            Vec3 rightLin = Vec3.Zero;
+            Vec3 rightAng = Vec3.Zero;
 
-            int rootId = session.RootInstanceId;
-            _manager.ReleaseOwnership(rootId, _player.GetInstanceID());
-            _manager.CancelRecoveryTracker(rootId);
+            if (useLeft)
+                _leftVelBuffer.ComputeReleaseVelocities(now, multiplier, out leftLin, out leftAng);
+            if (useRight)
+                _rightVelBuffer.ComputeReleaseVelocities(now, multiplier, out rightLin, out rightAng);
 
-            GameObject spriggullRoot = session.SpriggullRoot;
-            NetworkEntity netEntity = session.NetworkEntity;
-            AudioControl activeSquawk = session.ActiveSquawk;
-            session.PrepareForConsumption();
-
-            // 1. Eating crunch + cut-off squawk + feather/eating particles + strong controller haptic pulse.
-            EatingAndSquawkFeedback.PlayEatCrunchAndCutoffSquawk(
-                spriggullRoot,
-                mouthPos,
-                _player.gameObject,
-                activeSquawk,
-                _manager.ScheduleAudioStop);
-
-            EatingAndSquawkFeedback.SpawnEatingParticles(spriggullRoot, mouthPos, headForward);
-            VrHandInputReader.TryPulseHaptic(_player, session.HoldingController, 0.90f, 0.16f, 160f);
-
-            // 2. Authoritative hunger restoration (+ optional raw food penalty) on server.
-            if (NetworkSceneManager.IsServer)
+            if (useLeft && useRight)
             {
-                ApplyNutritionAndRawEffects(cfg);
+                linVel = (leftLin + rightLin) * 0.5f;
+                angVel = (leftAng + rightAng) * 0.5f;
             }
-
-            // 3. Clean entity despawn without corpse or loot drops.
-            DespawnConsumedSpriggull(spriggullRoot, netEntity);
-
-            if (cfg.EnableDebugLogging)
+            else if (useRight)
             {
-                _log?.Msg($"[RawAndWriggling] '{_player.name}' ate live '{spriggullRoot?.name}'! HungerRestore={cfg.HungerRestoreAmount:P0}, RawPenalty={cfg.RawPenaltyEnabled}");
+                linVel = rightLin;
+                angVel = rightAng;
+            }
+            else
+            {
+                linVel = leftLin;
+                angVel = leftAng;
             }
         }
 
-        private void ApplyNutritionAndRawEffects(RawConfigSnapshot cfg)
+        private void ApplyIncrementalHungerBite(float totalRestoreAmount, int totalBites)
+        {
+            try
+            {
+                StatManager statManager = _player.Health != null ? _player.Health.StatManager : null;
+                if (statManager != null && statManager.GetStat("Hunger", out Stat hungerStat) && hungerStat != null)
+                {
+                    float nextBase = HungerCalculator.ComputeIntermediateBiteBase(
+                        hungerStat.Base,
+                        hungerStat.Minimum,
+                        hungerStat.Maximum,
+                        totalRestoreAmount,
+                        totalBites);
+
+                    hungerStat.Base = nextBase;
+                    hungerStat.ForceServerUpdate();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Warning($"[RawAndWriggling] Failed incremental Hunger update: {ex.Message}");
+            }
+        }
+
+        private void ApplyFinalNutritionAndRawEffects(RawConfigSnapshot cfg)
         {
             HealthObject health = _player.Health;
             if (health == null)
@@ -333,11 +607,18 @@ namespace RawAndWriggling.Runtime
                 StatManager statManager = health.StatManager;
                 if (statManager != null && statManager.GetStat("Hunger", out Stat hungerStat) && hungerStat != null)
                 {
-                    float nextBase = HungerCalculator.ComputeNewBase(
-                        hungerStat.Base,
-                        hungerStat.Minimum,
-                        hungerStat.Maximum,
-                        cfg.HungerRestoreAmount);
+                    float remainingFraction = cfg.IncrementalHungerRestore && cfg.BitesToEat > 1
+                        ? cfg.HungerRestoreAmount / cfg.BitesToEat
+                        : cfg.HungerRestoreAmount;
+
+                    // When HungerRestoreAmount == 1.0f, always top off to full bar regardless of rounding.
+                    float nextBase = cfg.HungerRestoreAmount >= 0.999f
+                        ? hungerStat.Maximum
+                        : HungerCalculator.ComputeNewBase(
+                            hungerStat.Base,
+                            hungerStat.Minimum,
+                            hungerStat.Maximum,
+                            remainingFraction);
 
                     hungerStat.Base = nextBase;
                     hungerStat.ForceServerUpdate();
@@ -388,7 +669,6 @@ namespace RawAndWriggling.Runtime
 
                 if (spriggullRoot != null && !NetworkSceneManager.IsServer)
                 {
-                    // On a non-server client, suppress locally while server authority handles world state.
                     spriggullRoot.SetActive(false);
                 }
             }
@@ -396,23 +676,6 @@ namespace RawAndWriggling.Runtime
             {
                 _log?.Warning($"[RawAndWriggling] Error despawning consumed Spriggull: {ex.Message}");
             }
-        }
-
-        private void AbortSlotHold(HandSlot slot, double now)
-        {
-            if (slot.Session != null)
-            {
-                int releasedId = slot.Session.RootInstanceId;
-                slot.Session.RestoreAllImmediately(resetMotion: true);
-                slot.Session = null;
-                if (_player != null)
-                    _manager.ReleaseOwnership(releasedId, _player.GetInstanceID());
-                else
-                    _manager.ForceReleaseOwnership(releasedId);
-            }
-
-            slot.NextGrabAllowedTime = now + PostReleaseCooldownSeconds;
-            slot.StateMachine.AbortHold();
         }
 
         private bool IsInMouthEatingZone(
@@ -461,8 +724,11 @@ namespace RawAndWriggling.Runtime
         }
 
         private GameObject FindNearestLiveSpriggull(
-            Vector3 handPos,
+            Vector3 searchOrigin,
             float grabRadius,
+            Vector3 leftHandPos,
+            Vector3 rightHandPos,
+            bool requireBothHandsNear,
             out Spriggull bestAgent,
             out HealthObject bestHealth,
             out NetworkEntity bestNetEntity)
@@ -472,8 +738,8 @@ namespace RawAndWriggling.Runtime
             bestNetEntity = null;
 
             int hitCount = Physics.OverlapSphereNonAlloc(
-                handPos,
-                grabRadius + 0.50f,
+                searchOrigin,
+                grabRadius + 0.65f,
                 _overlapBuffer,
                 ~0,
                 QueryTriggerInteraction.Collide);
@@ -511,13 +777,28 @@ namespace RawAndWriggling.Runtime
                     continue;
 
                 Vector3 targetCenter = ResolveTargetCenter(root, agent, health);
-                float dist = MeasureDistance(col, targetCenter, handPos);
-                if (dist > grabRadius)
-                    continue;
+                float originDist = MeasureDistance(col, targetCenter, searchOrigin);
+                float leftDist = MeasureDistance(col, targetCenter, leftHandPos);
+                float rightDist = MeasureDistance(col, targetCenter, rightHandPos);
 
-                if (dist < bestDist)
+                if (requireBothHandsNear)
                 {
-                    bestDist = dist;
+                    if ((leftDist > grabRadius && rightDist > grabRadius && originDist > grabRadius) ||
+                        leftDist > (grabRadius * 1.35f) ||
+                        rightDist > (grabRadius * 1.35f))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (originDist > grabRadius)
+                        continue;
+                }
+
+                if (originDist < bestDist)
+                {
+                    bestDist = originDist;
                     bestRoot = root;
                     bestAgent = agent;
                     bestHealth = health;
@@ -589,7 +870,6 @@ namespace RawAndWriggling.Runtime
             if (agent == null && !nameMatches)
                 return null;
 
-            // Exclude cooked/dropped items such as Spriggull drumsticks.
             if (agent == null && root.GetComponent<Pickup>() != null)
                 return null;
 

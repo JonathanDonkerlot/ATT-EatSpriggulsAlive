@@ -21,9 +21,19 @@ namespace RawAndWriggling.Core.Config
         public float RawPenaltyDamage { get; }
         public bool EnableDebugLogging { get; }
 
+        // v1.1.0: Two-handed grabbing, slow multi-bite eating, and server-side vanilla client effects
+        public bool RequireTwoHandsToGrab { get; }
+        public bool RequireTwoHandsToEat { get; }
+        public float MaxHandSeparation { get; }
+        public int BitesToEat { get; }
+        public float BiteIntervalSeconds { get; }
+        public float EatProgressResetGraceSeconds { get; }
+        public bool IncrementalHungerRestore { get; }
+        public bool EnableVanillaClientEffectsProxy { get; }
+
         public RawConfigSnapshot(
             float grabRadius = 0.45f,
-            float mouthTriggerRadius = 0.24f,
+            float mouthTriggerRadius = 0.26f,
             float hungerRestoreAmount = 1.0f,
             bool enableFlailAudioAndHaptics = true,
             bool rawPenaltyEnabled = false,
@@ -36,10 +46,18 @@ namespace RawAndWriggling.Core.Config
             float mouthVerticalOffset = -0.08f,
             float rawPenaltyPoisonStrength = 0.40f,
             float rawPenaltyDamage = 0.10f,
-            bool enableDebugLogging = false)
+            bool enableDebugLogging = false,
+            bool requireTwoHandsToGrab = false,
+            bool requireTwoHandsToEat = false,
+            float maxHandSeparation = 1.10f,
+            int bitesToEat = 4,
+            float biteIntervalSeconds = 0.65f,
+            float eatProgressResetGraceSeconds = 1.5f,
+            bool incrementalHungerRestore = true,
+            bool enableVanillaClientEffectsProxy = true)
         {
             GrabRadius = Clamp(grabRadius, 0.15f, 1.50f, 0.45f);
-            MouthTriggerRadius = Clamp(mouthTriggerRadius, 0.10f, 0.60f, 0.24f);
+            MouthTriggerRadius = Clamp(mouthTriggerRadius, 0.10f, 0.60f, 0.26f);
             HungerRestoreAmount = Clamp(hungerRestoreAmount, 0.0f, 1.0f, 1.0f);
             EnableFlailAudioAndHaptics = enableFlailAudioAndHaptics;
             RawPenaltyEnabled = rawPenaltyEnabled;
@@ -53,12 +71,30 @@ namespace RawAndWriggling.Core.Config
             RawPenaltyPoisonStrength = Clamp(rawPenaltyPoisonStrength, 0.0f, 5.0f, 0.40f);
             RawPenaltyDamage = Clamp(rawPenaltyDamage, 0.0f, 2.0f, 0.10f);
             EnableDebugLogging = enableDebugLogging;
+
+            RequireTwoHandsToGrab = requireTwoHandsToGrab;
+            RequireTwoHandsToEat = requireTwoHandsToEat;
+            MaxHandSeparation = Clamp(maxHandSeparation, 0.35f, 2.00f, 1.10f);
+            BitesToEat = ClampInt(bitesToEat, 1, 10, 4);
+            BiteIntervalSeconds = Clamp(biteIntervalSeconds, 0.25f, 2.00f, 0.65f);
+            EatProgressResetGraceSeconds = Clamp(eatProgressResetGraceSeconds, 0.20f, 5.00f, 1.50f);
+            IncrementalHungerRestore = incrementalHungerRestore;
+            EnableVanillaClientEffectsProxy = enableVanillaClientEffectsProxy;
         }
 
         private static float Clamp(float value, float min, float max, float fallback)
         {
             if (float.IsNaN(value) || float.IsInfinity(value))
                 return fallback;
+            if (value < min)
+                return min;
+            if (value > max)
+                return max;
+            return value;
+        }
+
+        private static int ClampInt(int value, int min, int max, int fallback)
+        {
             if (value < min)
                 return min;
             if (value > max)

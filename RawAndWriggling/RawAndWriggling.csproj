@@ -43,6 +43,10 @@
       <HintPath>$(GameDir)\A Township Tale_Data\Managed\Alta.Singletons.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Alta.Serialization.Runtime">
+      <HintPath>$(GameDir)\A Township Tale_Data\Managed\Alta.Serialization.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>$(GameDir)\A Township Tale_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>
