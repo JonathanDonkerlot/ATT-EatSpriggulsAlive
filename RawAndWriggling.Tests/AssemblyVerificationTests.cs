@@ -64,7 +64,7 @@ namespace RawAndWriggling.Tests
             CustomAttribute infoAttr = modAsm.CustomAttributes.FirstOrDefault(a => a.AttributeType.Name == "MelonInfoAttribute");
             Assert.NotNull(infoAttr);
             Assert.Equal("Raw & Wriggling", infoAttr.ConstructorArguments[1].Value);
-            Assert.Equal("1.1.0", infoAttr.ConstructorArguments[2].Value);
+            Assert.Equal("1.1.1", infoAttr.ConstructorArguments[2].Value);
 
             Assert.Contains(modAsm.CustomAttributes, a => a.AttributeType.Name == "MelonGameAttribute");
 

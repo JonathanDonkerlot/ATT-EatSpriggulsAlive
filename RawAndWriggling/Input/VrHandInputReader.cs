@@ -68,6 +68,9 @@ namespace RawAndWriggling.Input
             if (player == null || controller == null)
                 return false;
 
+            if (!player.IsLocalPlayer)
+                return TryReadReplicatedGestureGrip(controller);
+
             if (controller.PlayerInput != null)
             {
                 try

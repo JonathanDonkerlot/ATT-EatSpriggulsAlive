@@ -49,7 +49,7 @@ namespace RawAndWriggling
 
             RawConfigSnapshot snap = _config.Snapshot;
             LoggerInstance.Msg(
-                $"[RawAndWriggling] v1.1.0 Initialized (Server-Authoritative | Zero Client Install Required) | " +
+                $"[RawAndWriggling] v1.1.1 Initialized (Server-Authoritative | Zero Client Install Required) | " +
                 $"GrabRadius={snap.GrabRadius:F2}m, MouthRadius={snap.MouthTriggerRadius:F2}m, " +
                 $"Bites={snap.BitesToEat}x{snap.BiteIntervalSeconds:F2}s, Require2Hands={snap.RequireTwoHandsToGrab}, " +
                 $"HungerRestore={snap.HungerRestoreAmount:P0}, VanillaProxy={snap.EnableVanillaClientEffectsProxy}, " +
